@@ -44,6 +44,14 @@ export interface ASTIndex {
   call_edges: Array<{ source: string; target: string }>;
 }
 
+export interface SuspectedLocation {
+  file_path: string;
+  function_name: string;
+  line_range: string;
+  focus_area: string;
+  confidence: number;
+}
+
 export interface RootCauseCandidate {
   file_path: string;
   function_name: string;
@@ -51,6 +59,24 @@ export interface RootCauseCandidate {
   line_end: number;
   confidence: number;
   explanation: string;
+}
+
+export interface SocraticQuestion {
+  id: number;
+  question: string;
+  target_file: string;
+  hint_focus: string;
+}
+
+export interface ProgressiveHint {
+  level: 1 | 2 | 3;
+  title: string;
+  hint: string;
+}
+
+export interface EditableFile {
+  file_path: string;
+  content: string;
 }
 
 export interface FileDiff {
@@ -67,24 +93,40 @@ export interface StageEvent {
   detail: string;
 }
 
-export interface InvestigationReport {
+export interface GuidedInvestigationReport {
   investigation_id: string;
-  status: "VERIFIED" | "FAILED" | "UNVERIFIED";
+  status: "GUIDED_READY" | "FAILED";
   runner_mode: RunnerMode;
   baseline_tests: TestRunSummary;
   repro_test_verified: boolean;
-  after_tests: TestRunSummary;
-  regression_free: boolean;
-  retry_count: number;
-  root_causes: RootCauseCandidate[];
+  issue_explanation: string;
+  suspected_locations: SuspectedLocation[];
+  socratic_questions: SocraticQuestion[];
+  progressive_hints: ProgressiveHint[];
   reproduction_test_filename: string;
   reproduction_test_code: string;
-  diffs: FileDiff[];
+  editable_files: EditableFile[];
   ast_index: ASTIndex;
   known_limitations: string[];
-  summary: string;
   stages: StageEvent[];
   created_at: string;
+}
+
+export interface VerifyUserFixResponse {
+  investigation_id: string;
+  verified: boolean;
+  status: "VERIFIED" | "NEEDS_WORK";
+  runner_mode: RunnerMode;
+  before_tests: TestRunSummary;
+  after_tests: TestRunSummary;
+  regression_free: boolean;
+  repro_test_passed: boolean;
+  diffs: FileDiff[];
+  failing_feedback?: string | null;
+}
+
+export interface MentorChatResponse {
+  guidance: string;
 }
 
 export interface HealthStatus {

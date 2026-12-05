@@ -8,10 +8,8 @@ const DEFAULT_STAGES: StageEvent[] = [
   { stage: 1, name: "Workspace Ingestion", status: "pending", detail: "Waiting to start" },
   { stage: 2, name: "AST Codebase Intelligence", status: "pending", detail: "Parse Python AST & call graph" },
   { stage: 3, name: "Baseline Test Execution", status: "pending", detail: "Establish initial pytest baseline" },
-  { stage: 4, name: "AI Root Cause & Patch Generation", status: "pending", detail: "Rank root causes & craft patch" },
-  { stage: 5, name: "Patch Application & Unified Diff", status: "pending", detail: "Apply surgical edits & compute diffs" },
-  { stage: 6, name: "Executable Verification", status: "pending", detail: "Verify zero regressions (up to 2 retries)" },
-  { stage: 7, name: "Explainable Repair Report", status: "pending", detail: "Assemble proof & limitations" },
+  { stage: 4, name: "Socratic Diagnosis & Hints", status: "pending", detail: "Generate diagnostic questions, hints & repro test" },
+  { stage: 5, name: "User Fix & Sandbox Verification", status: "pending", detail: "Edit code yourself & verify in sandbox" },
 ];
 
 interface PipelineStepperProps {
@@ -25,9 +23,9 @@ export function PipelineStepper({ stages }: PipelineStepperProps) {
   });
 
   return (
-    <div className="rounded-xl border border-zinc-800 bg-[#111114] p-5 shadow-lg">
+    <div className="rounded-xl border border-zinc-800 bg-[#111114]/95 p-5 shadow-lg">
       <h2 className="text-sm font-semibold tracking-wide text-zinc-100 uppercase mb-4">
-        7-Stage Verification Pipeline
+        Guided Debugging Pipeline
       </h2>
       <div className="space-y-3">
         {merged.map((st) => {

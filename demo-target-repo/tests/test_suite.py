@@ -1,9 +1,11 @@
-"""Test suite for demo-target-repo (12 tests: 9 pass, 3 fail initially)."""
+"""Test suite for demo-target-repo (15 tests: 11 pass, 4 fail initially)."""
 
+import threading
 import pytest
 
 from app.auth import is_token_valid
 from app.cart import ShoppingCart
+from app.loop_processor import collect_valid_events
 
 
 def test_add_single_item_subtotal():
@@ -76,3 +78,32 @@ def test_token_invalid_at_exact_expiry():
 
 def test_token_invalid_before_issue_time():
     assert is_token_valid(issued_at=1000, ttl_seconds=60, current_time=999) is False
+
+
+def test_collect_valid_events_all_positive():
+    assert collect_valid_events([10, 20, 30]) == [10, 20, 30]
+
+
+def test_collect_valid_events_empty():
+    assert collect_valid_events([]) == []
+
+
+def test_collect_valid_events_with_negatives():
+    """Fails initially with TimeoutError due to infinite loop on negative values."""
+    result_holder = {}
+    error_holder = {}
+
+    def _run():
+        try:
+            result_holder["value"] = collect_valid_events([10, -1, 20, -99, 30])
+        except Exception as exc:
+            error_holder["exc"] = exc
+
+    worker = threading.Thread(target=_run, daemon=True)
+    worker.start()
+    worker.join(timeout=1.5)
+    if worker.is_alive():
+        pytest.fail("TimeoutError: Infinite loop detected in collect_valid_events (exceeded 1.5s)")
+    if "exc" in error_holder:
+        raise error_holder["exc"]
+    assert result_holder["value"] == [10, 20, 30]

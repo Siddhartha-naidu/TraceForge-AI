@@ -1,7 +1,6 @@
-"""Stage 5 & 6: Safe file patching, unified diff generation & self-healing retry loop."""
+"""Safe file patching, unified diff generation, and Socratic verification engine."""
 
 import difflib
-import shutil
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -9,22 +8,27 @@ from typing import Callable, List, Optional
 
 from app.config import Settings
 from app.models.schemas import (
-    AIInvestigationPlan,
     ASTIndex,
+    EditableFile,
     FileDiff,
     FilePatchEdit,
-    InvestigationReport,
+    GuidedInvestigationReport,
+    SocraticGuidancePlan,
     StageEvent,
     TestRunSummary,
+    VerifyUserFixResponse,
 )
-from app.services.ai_investigator import investigate_codebase
+from app.services.ai_investigator import (
+    generate_followup_socratic_hint,
+    investigate_socratic,
+)
 from app.services.ast_mapper import build_ast_index, format_numbered_sources
 from app.services.llm_provider import BaseLLMProvider
 from app.services.sandbox_runner import resolve_runner_mode, run_pytest_sandbox
 
 
 class PatchApplicationError(ValueError):
-    """Raised when a patch cannot be safely applied."""
+    """Raised when a patch or user edit cannot be safely applied."""
 
 
 def is_existing_test_file(rel_path: str) -> bool:
@@ -41,7 +45,7 @@ def is_existing_test_file(rel_path: str) -> bool:
 
 def _sanitize_repro_filename(workspace: Path, proposed_name: str) -> str:
     """Ensure the generated reproduction test filename is safe and follows naming rules."""
-    base = Path(proposed_name.replace("\\", "/")).name
+    base = Path((proposed_name or "test_traceforge_repro_bug.py").replace("\\", "/")).name
     if not base.startswith("test_traceforge_repro_"):
         base = f"test_traceforge_repro_{base}"
     if not base.endswith(".py"):
@@ -49,6 +53,35 @@ def _sanitize_repro_filename(workspace: Path, proposed_name: str) -> str:
     if (workspace / "tests").is_dir():
         return f"tests/{base}"
     return base
+
+
+def _compute_unified_diff(rel_path: str, old_text: str, new_text: str) -> FileDiff:
+    diff_lines = list(
+        difflib.unified_diff(
+            old_text.splitlines(keepends=True),
+            new_text.splitlines(keepends=True),
+            fromfile=f"a/{rel_path}",
+            tofile=f"b/{rel_path}",
+            lineterm="",
+        )
+    )
+    formatted_diff = "\n".join(line.rstrip("\r\n") for line in diff_lines)
+    additions = sum(
+        1
+        for line in diff_lines
+        if line.startswith("+") and not line.startswith("+++")
+    )
+    deletions = sum(
+        1
+        for line in diff_lines
+        if line.startswith("-") and not line.startswith("---")
+    )
+    return FileDiff(
+        file_path=rel_path,
+        unified_diff=formatted_diff,
+        additions=additions,
+        deletions=deletions,
+    )
 
 
 def apply_file_edits(workspace: Path, edits: List[FilePatchEdit]) -> List[FileDiff]:
@@ -92,65 +125,75 @@ def apply_file_edits(workspace: Path, edits: List[FilePatchEdit]) -> List[FileDi
         old_text = original_contents[rel_path]
         target_path = workspace_root / rel_path
         target_path.write_text(new_text, encoding="utf-8")
-
-        diff_lines = list(
-            difflib.unified_diff(
-                old_text.splitlines(keepends=True),
-                new_text.splitlines(keepends=True),
-                fromfile=f"a/{rel_path}",
-                tofile=f"b/{rel_path}",
-                lineterm="",
-            )
-        )
-        # Ensure clean newline joining
-        formatted_diff = "\n".join(line.rstrip("\r\n") for line in diff_lines)
-        additions = sum(
-            1
-            for line in diff_lines
-            if line.startswith("+") and not line.startswith("+++")
-        )
-        deletions = sum(
-            1
-            for line in diff_lines
-            if line.startswith("-") and not line.startswith("---")
-        )
-        diffs.append(
-            FileDiff(
-                file_path=rel_path,
-                unified_diff=formatted_diff,
-                additions=additions,
-                deletions=deletions,
-            )
-        )
+        diffs.append(_compute_unified_diff(rel_path, old_text, new_text))
 
     return diffs
 
 
-def _format_failure_feedback(summary: TestRunSummary) -> str:
-    parts = [
-        f"Pytest summary: passed={summary.passed}, failed={summary.failed}, errors={summary.errors}, timed_out={summary.timed_out}"
-    ]
-    for f in summary.failures[:5]:
-        parts.append(f"FAILED {f.nodeid}:\n{(f.traceback or '')[:1500]}")
-    if not summary.failures and summary.raw_output:
-        parts.append(summary.raw_output[:2000])
-    return "\n\n".join(parts)
+def apply_user_edits_and_diff(
+    workspace: Path, edited_files: List[EditableFile]
+) -> List[FileDiff]:
+    """Apply user-submitted file contents to `workspace` and return diffs for changed files."""
+    workspace_root = workspace.resolve()
+    diffs: List[FileDiff] = []
+
+    for ef in edited_files:
+        rel_path = ef.file_path.replace("\\", "/").lstrip("./")
+        if is_existing_test_file(rel_path):
+            raise PatchApplicationError(
+                f"Refusing to modify existing test file: {rel_path}"
+            )
+
+        target_path = (workspace_root / rel_path).resolve()
+        if workspace_root not in target_path.parents:
+            raise PatchApplicationError(
+                f"Path traversal blocked in user edit: {ef.file_path}"
+            )
+        if not target_path.is_file():
+            raise PatchApplicationError(f"Target file does not exist: {rel_path}")
+
+        old_text = target_path.read_text(encoding="utf-8")
+        new_text = ef.content
+        if old_text != new_text:
+            target_path.write_text(new_text, encoding="utf-8")
+            diffs.append(_compute_unified_diff(rel_path, old_text, new_text))
+
+    return diffs
 
 
-def run_verified_repair_pipeline(
+def collect_editable_files(
+    workspace: Path, ast_index: ASTIndex
+) -> List[EditableFile]:
+    """Collect non-test Python source files for the frontend interactive editor."""
+    editable: List[EditableFile] = []
+    for file_node in ast_index.files:
+        if is_existing_test_file(file_node.file_path):
+            continue
+        if file_node.file_path.endswith("__init__.py") and file_node.line_count <= 2:
+            continue
+        full_path = workspace / file_node.file_path
+        try:
+            content = full_path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        editable.append(EditableFile(file_path=file_node.file_path, content=content))
+    return editable
+
+
+def run_guided_investigation_pipeline(
     workspace: Path,
     bug_report: str,
     provider: BaseLLMProvider,
     settings: Settings,
     on_stage: Optional[Callable[[StageEvent], None]] = None,
-) -> InvestigationReport:
-    """Execute Stages 2-7 on an already-ingested workspace."""
-    investigation_id = f"tf-{uuid.uuid4().hex[:10]}"
+    investigation_id: Optional[str] = None,
+) -> GuidedInvestigationReport:
+    """Execute Socratic Guided Investigation (AST + Baseline + Repro Test + Guidance)."""
+    inv_id = investigation_id or f"tf-{uuid.uuid4().hex[:10]}"
     stages: List[StageEvent] = []
 
     def emit(stage: int, name: str, status: str, detail: str = "") -> None:
         event = StageEvent(stage=stage, name=name, status=status, detail=detail)  # type: ignore[arg-type]
-        # Replace existing stage entry if present, else append
         for idx, existing in enumerate(stages):
             if existing.stage == stage:
                 stages[idx] = event
@@ -166,6 +209,7 @@ def run_verified_repair_pipeline(
     emit(2, "AST Codebase Intelligence", "running", "Parsing Python AST & call graph...")
     ast_index: ASTIndex = build_ast_index(workspace)
     numbered_sources = format_numbered_sources(workspace, ast_index)
+    editable_files = collect_editable_files(workspace, ast_index)
     emit(
         2,
         "AST Codebase Intelligence",
@@ -184,172 +228,131 @@ def run_verified_repair_pipeline(
         f"Baseline ({runner_mode}): {baseline_tests.passed} passed, {baseline_tests.failed} failed, {baseline_tests.errors} errors.",
     )
 
-    # Keep a clean pristine copy of the baseline workspace for retries & repro verification
-    pristine_backup = workspace.parent / f"{workspace.name}_pristine"
-    if pristine_backup.exists():
-        shutil.rmtree(pristine_backup, ignore_errors=True)
-    shutil.copytree(workspace, pristine_backup)
-
-    max_retries = max(0, settings.max_retry_attempts)
-    previous_error: Optional[str] = None
-    final_plan: Optional[AIInvestigationPlan] = None
-    final_diffs: List[FileDiff] = []
-    final_after_tests: Optional[TestRunSummary] = None
-    repro_rel_path = ""
-    repro_verified = False
-    retry_count = 0
-    verified = False
-
-    try:
-        for attempt in range(max_retries + 1):
-            retry_count = attempt
-            attempt_label = "initial pass" if attempt == 0 else f"self-healing retry {attempt}/{max_retries}"
-
-            # Reset workspace from pristine backup before each attempt
-            for item in list(workspace.iterdir()):
-                if item.is_dir():
-                    shutil.rmtree(item, ignore_errors=True)
-                else:
-                    item.unlink(missing_ok=True)
-            shutil.copytree(pristine_backup, workspace, dirs_exist_ok=True)
-
-            # Stage 4: AI Root Cause & Patch Generation
-            emit(
-                4,
-                "AI Root Cause & Patch Generation",
-                "running",
-                f"Analyzing root causes & generating repair ({attempt_label})...",
-            )
-            plan = investigate_codebase(
-                provider=provider,
-                bug_report=bug_report,
-                ast_index=ast_index,
-                baseline_tests=baseline_tests,
-                numbered_sources=numbered_sources,
-                previous_attempt_error=previous_error,
-            )
-            final_plan = plan
-            emit(
-                4,
-                "AI Root Cause & Patch Generation",
-                "completed",
-                f"Identified {len(plan.root_causes)} root cause(s) and {len(plan.file_edits)} file edit(s).",
-            )
-
-            # Verify reproduction test fails on baseline before patching
-            repro_rel_path = _sanitize_repro_filename(
-                workspace, plan.reproduction_test_filename
-            )
-            repro_full_path = workspace / repro_rel_path
-            repro_full_path.parent.mkdir(parents=True, exist_ok=True)
-            repro_full_path.write_text(plan.reproduction_test_code, encoding="utf-8")
-
-            repro_baseline_run = run_pytest_sandbox(
-                workspace, settings, target_path=repro_rel_path
-            )
-            repro_fails_on_buggy = (
-                repro_baseline_run.failed > 0 or repro_baseline_run.errors > 0
-            )
-
-            # Stage 5: Patch Application & Unified Diff
-            emit(
-                5,
-                "Patch Application & Unified Diff",
-                "running",
-                f"Applying {len(plan.file_edits)} patch edit(s)...",
-            )
-            try:
-                final_diffs = apply_file_edits(workspace, plan.file_edits)
-            except PatchApplicationError as exc:
-                previous_error = f"Patch application error: {exc}"
-                emit(5, "Patch Application & Unified Diff", "failed", str(exc))
-                continue
-
-            emit(
-                5,
-                "Patch Application & Unified Diff",
-                "completed",
-                f"Applied patches across {len(final_diffs)} file(s).",
-            )
-
-            # Stage 6: Executable Verification & Self-Healing Retry Loop
-            emit(
-                6,
-                "Executable Verification",
-                "running",
-                f"Running full pytest suite on patched workspace ({attempt_label})...",
-            )
-            after_tests = run_pytest_sandbox(workspace, settings)
-            final_after_tests = after_tests
-
-            repro_after_run = run_pytest_sandbox(
-                workspace, settings, target_path=repro_rel_path
-            )
-            repro_passes_after_fix = (
-                repro_after_run.passed > 0
-                and repro_after_run.failed == 0
-                and repro_after_run.errors == 0
-            )
-            repro_verified = repro_fails_on_buggy and repro_passes_after_fix
-
-            regression_free = (
-                not after_tests.timed_out
-                and after_tests.failed == 0
-                and after_tests.errors == 0
-                and after_tests.passed >= baseline_tests.passed
-            )
-
-            if regression_free:
-                verified = True
-                emit(
-                    6,
-                    "Executable Verification",
-                    "completed",
-                    f"VERIFIED: {after_tests.passed} passed, 0 failed (repro verified={repro_verified}).",
-                )
-                break
-            else:
-                previous_error = _format_failure_feedback(after_tests)
-                emit(
-                    6,
-                    "Executable Verification",
-                    "failed" if attempt == max_retries else "running",
-                    f"Attempt failed ({after_tests.failed} failed, {after_tests.errors} errors). Retrying..."
-                    if attempt < max_retries
-                    else f"Verification failed after {max_retries} retries.",
-                )
-    finally:
-        if pristine_backup.exists():
-            shutil.rmtree(pristine_backup, ignore_errors=True)
-
-    # Stage 7: Explainable Repair Report
-    status = "VERIFIED" if verified else "FAILED"
+    # Stage 4: Socratic Diagnosis & Repro Test Generation
     emit(
-        7,
-        "Explainable Repair Report",
-        "completed" if verified else "failed",
-        f"Final status: {status}",
+        4,
+        "Socratic Diagnosis & Hints",
+        "running",
+        "Generating diagnostic questions, progressive hints & reproduction test...",
+    )
+    plan: SocraticGuidancePlan = investigate_socratic(
+        provider=provider,
+        bug_report=bug_report,
+        ast_index=ast_index,
+        baseline_tests=baseline_tests,
+        numbered_sources=numbered_sources,
     )
 
-    if final_after_tests is None:
-        final_after_tests = TestRunSummary(runner_mode=runner_mode)
+    repro_rel_path = _sanitize_repro_filename(
+        workspace, plan.reproduction_test_filename
+    )
+    repro_full_path = workspace / repro_rel_path
+    repro_full_path.parent.mkdir(parents=True, exist_ok=True)
+    repro_full_path.write_text(plan.reproduction_test_code, encoding="utf-8")
 
-    return InvestigationReport(
-        investigation_id=investigation_id,
-        status=status,  # type: ignore[arg-type]
+    repro_run = run_pytest_sandbox(workspace, settings, target_path=repro_rel_path)
+    repro_verified = repro_run.failed > 0 or repro_run.errors > 0
+    repro_full_path.unlink(missing_ok=True)
+
+    emit(
+        4,
+        "Socratic Diagnosis & Hints",
+        "completed",
+        f"Prepared {len(plan.socratic_questions)} diagnostic questions & {len(plan.progressive_hints)} tiered hints.",
+    )
+
+    emit(
+        5,
+        "User Fix & Sandbox Verification",
+        "pending",
+        "Edit the source code in the workbench and click 'Run Sandbox & Verify My Fix'.",
+    )
+
+    return GuidedInvestigationReport(
+        investigation_id=inv_id,
+        status="GUIDED_READY",
         runner_mode=runner_mode,
         baseline_tests=baseline_tests,
         repro_test_verified=repro_verified,
-        after_tests=final_after_tests,
-        regression_free=verified,
-        retry_count=retry_count,
-        root_causes=final_plan.root_causes if final_plan else [],
+        issue_explanation=plan.issue_explanation,
+        suspected_locations=plan.suspected_locations,
+        socratic_questions=plan.socratic_questions,
+        progressive_hints=plan.progressive_hints,
         reproduction_test_filename=repro_rel_path,
-        reproduction_test_code=final_plan.reproduction_test_code if final_plan else "",
-        diffs=final_diffs,
+        reproduction_test_code=plan.reproduction_test_code,
+        editable_files=editable_files,
         ast_index=ast_index,
-        known_limitations=final_plan.known_limitations if final_plan else [],
-        summary=final_plan.summary if final_plan else "Investigation did not complete.",
+        known_limitations=plan.known_limitations,
         stages=stages,
         created_at=datetime.now(timezone.utc).isoformat(),
+    )
+
+
+def verify_user_fix_in_sandbox(
+    investigation_id: str,
+    workspace: Path,
+    edited_files: List[EditableFile],
+    repro_filename: str,
+    repro_code: str,
+    settings: Settings,
+    provider: Optional[BaseLLMProvider] = None,
+    baseline_tests: Optional[TestRunSummary] = None,
+) -> VerifyUserFixResponse:
+    """Apply the user's edited code to `workspace`, run pytest, and return verification proof."""
+    runner_mode = resolve_runner_mode(settings)
+    before_tests = baseline_tests or run_pytest_sandbox(workspace, settings)
+
+    diffs = apply_user_edits_and_diff(workspace, edited_files)
+
+    repro_rel = ""
+    if repro_code.strip():
+        repro_rel = _sanitize_repro_filename(workspace, repro_filename)
+        repro_path = workspace / repro_rel
+        repro_path.parent.mkdir(parents=True, exist_ok=True)
+        repro_path.write_text(repro_code, encoding="utf-8")
+
+    after_tests = run_pytest_sandbox(workspace, settings)
+
+    repro_passed = True
+    if repro_rel:
+        repro_run = run_pytest_sandbox(workspace, settings, target_path=repro_rel)
+        repro_passed = (
+            repro_run.passed > 0
+            and repro_run.failed == 0
+            and repro_run.errors == 0
+            and not repro_run.timed_out
+        )
+
+    regression_free = (
+        not after_tests.timed_out
+        and after_tests.failed == 0
+        and after_tests.errors == 0
+        and after_tests.passed >= before_tests.passed
+    )
+    verified = regression_free and repro_passed
+
+    failing_feedback: Optional[str] = None
+    if not verified:
+        if provider is not None:
+            try:
+                failing_feedback = generate_followup_socratic_hint(provider, after_tests)
+            except Exception:
+                failing_feedback = None
+        if not failing_feedback:
+            failing_feedback = (
+                f"{after_tests.failed} test(s) and {after_tests.errors} error(s) still remain. "
+                "Inspect the failure tracebacks and check your edge-case conditions."
+            )
+
+    return VerifyUserFixResponse(
+        investigation_id=investigation_id,
+        verified=verified,
+        status="VERIFIED" if verified else "NEEDS_WORK",
+        runner_mode=runner_mode,
+        before_tests=before_tests,
+        after_tests=after_tests,
+        regression_free=regression_free,
+        repro_test_passed=repro_passed,
+        diffs=diffs,
+        failing_feedback=failing_feedback,
     )

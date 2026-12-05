@@ -1,4 +1,4 @@
-"""Pydantic v2 schemas for TraceForge AI API and LLM structured outputs."""
+"""Pydantic v2 schemas for TraceForge AI Socratic Debugging & Verification Platform."""
 
 from typing import Dict, List, Literal, Optional
 from pydantic import BaseModel, Field
@@ -48,13 +48,44 @@ class ASTIndex(BaseModel):
     call_edges: List[Dict[str, str]] = Field(default_factory=list)
 
 
-class RootCauseCandidate(BaseModel):
+class SuspectedLocation(BaseModel):
     file_path: str
     function_name: str
-    line_start: int
-    line_end: int
-    confidence: float = Field(ge=0.0, le=1.0)
-    explanation: str
+    line_range: str
+    focus_area: str
+    confidence: float = Field(ge=0.0, le=1.0, default=0.9)
+
+
+class SocraticQuestion(BaseModel):
+    id: int
+    question: str
+    target_file: str
+    hint_focus: str
+
+
+class ProgressiveHint(BaseModel):
+    level: Literal[1, 2, 3]
+    title: str
+    hint: str
+
+
+class EditableFile(BaseModel):
+    file_path: str
+    content: str
+
+
+class SocraticGuidancePlan(BaseModel):
+    """Structured Socratic debugging guidance from LLM (no direct fix code)."""
+
+    issue_explanation: str
+    suspected_locations: List[SuspectedLocation]
+    socratic_questions: List[SocraticQuestion]
+    progressive_hints: List[ProgressiveHint]
+    reproduction_test_filename: str = Field(
+        description="Standalone pytest filename starting with test_traceforge_repro_"
+    )
+    reproduction_test_code: str
+    known_limitations: List[str] = Field(default_factory=list)
 
 
 class FilePatchEdit(BaseModel):
@@ -62,17 +93,6 @@ class FilePatchEdit(BaseModel):
     original_snippet: str
     replacement_snippet: str
     rationale: str
-
-
-class AIInvestigationPlan(BaseModel):
-    summary: str
-    root_causes: List[RootCauseCandidate]
-    reproduction_test_filename: str = Field(
-        description="Standalone pytest filename starting with test_traceforge_repro_"
-    )
-    reproduction_test_code: str
-    file_edits: List[FilePatchEdit]
-    known_limitations: List[str] = Field(default_factory=list)
 
 
 class FileDiff(BaseModel):
@@ -89,21 +109,58 @@ class StageEvent(BaseModel):
     detail: str = ""
 
 
-class InvestigationReport(BaseModel):
+class GuidedInvestigationReport(BaseModel):
     investigation_id: str
-    status: Literal["VERIFIED", "FAILED", "UNVERIFIED"]
+    status: Literal["GUIDED_READY", "FAILED"]
     runner_mode: Literal["docker-isolated", "subprocess-restricted-fallback"]
     baseline_tests: TestRunSummary
     repro_test_verified: bool = False
-    after_tests: TestRunSummary
-    regression_free: bool = False
-    retry_count: int = 0
-    root_causes: List[RootCauseCandidate] = Field(default_factory=list)
+    issue_explanation: str = ""
+    suspected_locations: List[SuspectedLocation] = Field(default_factory=list)
+    socratic_questions: List[SocraticQuestion] = Field(default_factory=list)
+    progressive_hints: List[ProgressiveHint] = Field(default_factory=list)
     reproduction_test_filename: str = ""
     reproduction_test_code: str = ""
-    diffs: List[FileDiff] = Field(default_factory=list)
+    editable_files: List[EditableFile] = Field(default_factory=list)
     ast_index: ASTIndex = Field(default_factory=ASTIndex)
     known_limitations: List[str] = Field(default_factory=list)
-    summary: str = ""
     stages: List[StageEvent] = Field(default_factory=list)
     created_at: str = ""
+
+
+class VerifyUserFixRequest(BaseModel):
+    investigation_id: str
+    source_type: Literal["demo", "github", "zip"]
+    github_url: Optional[str] = None
+    edited_files: List[EditableFile]
+    reproduction_test_filename: str = "tests/test_traceforge_repro_user.py"
+    reproduction_test_code: str = ""
+    baseline_tests: Optional[TestRunSummary] = None
+
+
+class VerifyUserFixResponse(BaseModel):
+    investigation_id: str
+    verified: bool
+    status: Literal["VERIFIED", "NEEDS_WORK"]
+    runner_mode: Literal["docker-isolated", "subprocess-restricted-fallback"]
+    before_tests: TestRunSummary
+    after_tests: TestRunSummary
+    regression_free: bool
+    repro_test_passed: bool
+    diffs: List[FileDiff] = Field(default_factory=list)
+    failing_feedback: Optional[str] = None
+
+
+class MentorChatRequest(BaseModel):
+    bug_report: str
+    issue_explanation: str
+    user_question: str
+    current_code_context: Optional[str] = None
+
+
+class MentorChatResponse(BaseModel):
+    guidance: str
+
+
+class SocraticFollowupHint(BaseModel):
+    guidance: str
