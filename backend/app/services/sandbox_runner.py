@@ -223,9 +223,12 @@ def run_pytest_sandbox(
             "/workspace",
             settings.docker_image,
             "pytest",
+            "-q",
+            "-p",
+            "no:cacheprovider",
+            "--disable-warnings",
             "--json-report",
             f"--json-report-file=/workspace/{report_filename}",
-            "-v",
             "--tb=short",
         ]
         if target_path:
@@ -248,9 +251,12 @@ def run_pytest_sandbox(
             sys.executable,
             "-m",
             "pytest",
+            "-q",
+            "-p",
+            "no:cacheprovider",
+            "--disable-warnings",
             "--json-report",
             f"--json-report-file={report_filename}",
-            "-v",
             "--tb=short",
         ]
         if target_path:

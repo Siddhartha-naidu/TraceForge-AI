@@ -275,7 +275,7 @@ def test_gemini_503_backoff_and_failover(monkeypatch):
     sleep_calls = []
     monkeypatch.setattr("app.services.llm_provider.time.sleep", lambda s: sleep_calls.append(s))
 
-    provider = GeminiProvider(api_key="dummy-key", model="gemini-3.8-flash", discover_models=False)
+    provider = GeminiProvider(api_key="dummy-key", model="gemini-3.5-flash-lite", discover_models=False)
     models_tried = []
 
     class FakeServerError(Exception):
@@ -285,7 +285,7 @@ def test_gemini_503_backoff_and_failover(monkeypatch):
 
     def fake_generate_content(*, model, contents, config):
         models_tried.append(model)
-        if model == "gemini-3.8-flash":
+        if model == "gemini-3.5-flash-lite":
             raise FakeServerError("503 UNAVAILABLE. Model is overloaded.", code=503)
         return SimpleNamespace(
             text=SocraticFollowupHint(guidance="Recovered via fallback model.").model_dump_json()
@@ -296,10 +296,9 @@ def test_gemini_503_backoff_and_failover(monkeypatch):
     hint = provider.generate_structured("prompt", SocraticFollowupHint, "sys")
     assert hint.guidance == "Recovered via fallback model."
     assert models_tried == [
-        "gemini-3.8-flash",
-        "gemini-3.8-flash",
-        "gemini-3.8-flash",
         "gemini-3.5-flash-lite",
+        "gemini-3.5-flash-lite",
+        "gemini-3.5-flash",
     ]
-    assert sleep_calls == [1.0, 2.0]
-    assert provider.active_model == "gemini-3.5-flash-lite"
+    assert sleep_calls == [0.25]
+    assert provider.active_model == "gemini-3.5-flash"

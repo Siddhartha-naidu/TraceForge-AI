@@ -17,7 +17,7 @@ class Settings(BaseSettings):
     )
 
     gemini_api_key: str = ""
-    gemini_model: str = "gemini-2.5-flash"
+    gemini_model: str = "gemini-3.5-flash-lite"
     runner_mode: Literal["auto", "docker", "subprocess"] = "auto"
     sandbox_timeout_seconds: int = 25
     docker_image: str = "traceforge-runner:latest"

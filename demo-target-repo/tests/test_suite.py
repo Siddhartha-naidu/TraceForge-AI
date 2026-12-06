@@ -101,9 +101,9 @@ def test_collect_valid_events_with_negatives():
 
     worker = threading.Thread(target=_run, daemon=True)
     worker.start()
-    worker.join(timeout=1.5)
+    worker.join(timeout=0.3)
     if worker.is_alive():
-        pytest.fail("TimeoutError: Infinite loop detected in collect_valid_events (exceeded 1.5s)")
+        pytest.fail("TimeoutError: Infinite loop detected in collect_valid_events (exceeded 0.3s)")
     if "exc" in error_holder:
         raise error_holder["exc"]
     assert result_holder["value"] == [10, 20, 30]

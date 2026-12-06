@@ -14,14 +14,14 @@ logger = logging.getLogger("traceforge.llm")
 T = TypeVar("T", bound=BaseModel)
 
 DEFAULT_FALLBACK_MODELS: List[str] = [
-    "gemini-3.8-flash",
     "gemini-3.5-flash-lite",
+    "gemini-3.5-flash",
+    "gemini-3.8-flash",
     "gemini-2.5-flash",
     "gemini-2.0-flash",
-    "gemini-1.5-flash",
 ]
 
-BACKOFF_DELAYS_SECONDS = (1.0, 2.0)
+BACKOFF_DELAYS_SECONDS = (0.25,)
 
 
 class LLMProviderError(RuntimeError):
@@ -72,7 +72,7 @@ class GeminiProvider(BaseLLMProvider):
     def __init__(
         self,
         api_key: str,
-        model: str = "gemini-2.5-flash",
+        model: str = "gemini-3.5-flash-lite",
         discover_models: bool = True,
     ) -> None:
         cleaned_key = (api_key or "").strip().strip('"').strip("'")
@@ -150,12 +150,22 @@ class GeminiProvider(BaseLLMProvider):
         response_schema: Type[T],
         system_instruction: str,
     ) -> T:
-        config = types.GenerateContentConfig(
-            system_instruction=system_instruction,
-            response_mime_type="application/json",
-            response_json_schema=response_schema.model_json_schema(),
-            temperature=0.1,
-        )
+        base_config_kwargs = {
+            "system_instruction": system_instruction,
+            "response_mime_type": "application/json",
+            "response_json_schema": response_schema.model_json_schema(),
+            "temperature": 0.1,
+            "max_output_tokens": 1800,
+        }
+        try:
+            config = types.GenerateContentConfig(
+                **base_config_kwargs,
+                thinking_config=types.ThinkingConfig(thinking_budget=0),
+            )
+            has_thinking_config = True
+        except Exception:
+            config = types.GenerateContentConfig(**base_config_kwargs)
+            has_thinking_config = False
 
         response = None
         last_error: Optional[Exception] = None
@@ -164,13 +174,15 @@ class GeminiProvider(BaseLLMProvider):
         for idx, candidate_model in enumerate(candidates):
             has_next_model = idx < len(candidates) - 1
             max_attempts = len(BACKOFF_DELAYS_SECONDS) + 1
+            model_config = config
+            retried_without_thinking = False
 
             for attempt in range(max_attempts):
                 try:
                     response = self.client.models.generate_content(
                         model=candidate_model,
                         contents=prompt,
-                        config=config,
+                        config=model_config,
                     )
                     self.active_model = candidate_model
                     break
@@ -188,6 +200,32 @@ class GeminiProvider(BaseLLMProvider):
                         status_code,
                         err_msg,
                     )
+
+                    if (
+                        has_thinking_config
+                        and not retried_without_thinking
+                        and "thinking" in err_msg.lower()
+                    ):
+                        retried_without_thinking = True
+                        model_config = types.GenerateContentConfig(**base_config_kwargs)
+                        logger.warning(
+                            "Retrying model=%s without thinking_config...",
+                            candidate_model,
+                        )
+                        try:
+                            response = self.client.models.generate_content(
+                                model=candidate_model,
+                                contents=prompt,
+                                config=model_config,
+                            )
+                            self.active_model = candidate_model
+                            break
+                        except Exception as inner_exc:
+                            last_error = inner_exc
+                            status_code = getattr(inner_exc, "code", None) or getattr(
+                                inner_exc, "status_code", None
+                            )
+                            err_msg = str(inner_exc)
 
                     is_capacity = _is_capacity_or_rate_error(
                         exc, status_code, err_msg
