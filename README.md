@@ -13,6 +13,8 @@
 
 - **Demo Video (Google Drive):** https://drive.google.com/file/d/1g5VQM3QtDSbwkK6-nkRSF_H2r9ereYEh/view?usp=drivesdk
 - **GitHub Repository:** https://github.com/Siddhartha-naidu/TraceForce-AI
+- **Live Web App (Vercel):** [trace-force-ai.vercel.app](https://trace-force-ai.vercel.app)
+- **Backend API Health (Render):** [traceforce-ai.onrender.com/api/health](https://traceforce-ai.onrender.com/api/health)
 
 ---
 
