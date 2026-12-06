@@ -19,8 +19,22 @@ import {
   VerifyUserFixResponse,
 } from "@/types/traceforge";
 
-const API_BASE =
-  process.env.NEXT_PUBLIC_API_BASE_URL || "http://localhost:8000";
+function resolveApiBaseUrl(): string {
+  const envUrl =
+    process.env.NEXT_PUBLIC_API_URL?.trim() ||
+    process.env.NEXT_PUBLIC_API_BASE_URL?.trim();
+  if (envUrl) {
+    return envUrl;
+  }
+  if (
+    typeof window !== "undefined" &&
+    window.location.hostname !== "localhost" &&
+    window.location.hostname !== "127.0.0.1"
+  ) {
+    return "https://traceforce-ai.onrender.com";
+  }
+  return "http://localhost:8000";
+}
 
 export default function HomePage() {
   const [sourceType, setSourceType] = useState<SourceType>("demo");
@@ -28,6 +42,12 @@ export default function HomePage() {
   const [zipFile, setZipFile] = useState<File | null>(null);
   const [bugReport, setBugReport] = useState("");
 
+  const [apiBaseUrl, setApiBaseUrl] = useState<string>(
+    () =>
+      process.env.NEXT_PUBLIC_API_URL?.trim() ||
+      process.env.NEXT_PUBLIC_API_BASE_URL?.trim() ||
+      "http://localhost:8000"
+  );
   const [health, setHealth] = useState<HealthStatus | null>(null);
   const [isRunning, setIsRunning] = useState(false);
   const [isVerifying, setIsVerifying] = useState(false);
@@ -43,7 +63,9 @@ export default function HomePage() {
   >("coach");
 
   useEffect(() => {
-    fetch(`${API_BASE}/api/health`)
+    const resolved = resolveApiBaseUrl();
+    setApiBaseUrl(resolved);
+    fetch(`${resolved}/api/health`)
       .then((res) => (res.ok ? res.json() : null))
       .then((data: HealthStatus | null) => {
         if (data) setHealth(data);
@@ -70,7 +92,7 @@ export default function HomePage() {
         formData.append("zip_file", zipFile);
       }
 
-      const res = await fetch(`${API_BASE}/api/investigate/stream`, {
+      const res = await fetch(`${apiBaseUrl}/api/investigate/stream`, {
         method: "POST",
         body: formData,
       });
@@ -146,7 +168,7 @@ export default function HomePage() {
     setError(null);
 
     try {
-      const res = await fetch(`${API_BASE}/api/verify-user-fix`, {
+      const res = await fetch(`${apiBaseUrl}/api/verify-user-fix`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -237,7 +259,7 @@ export default function HomePage() {
               </>
             ) : (
               <span className="rounded-md border border-zinc-800 bg-[#111114] px-2.5 py-1 text-[11px] font-mono text-zinc-500">
-                Backend: {API_BASE}
+                Backend: {apiBaseUrl}
               </span>
             )}
           </div>
@@ -314,7 +336,7 @@ export default function HomePage() {
                       report={report}
                       bugReport={bugReport}
                       activeFileContent={activeFileContent}
-                      apiBase={API_BASE}
+                      apiBase={apiBaseUrl}
                     />
                     <UserFixEditor
                       files={editedFiles}
