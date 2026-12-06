@@ -21,12 +21,22 @@ class Settings(BaseSettings):
     runner_mode: Literal["auto", "docker", "subprocess"] = "auto"
     sandbox_timeout_seconds: int = 25
     docker_image: str = "traceforge-runner:latest"
-    allowed_origins: str = "http://localhost:3000,http://127.0.0.1:3000"
+    allowed_origins: str = (
+        "http://localhost:3000,http://127.0.0.1:3000,"
+        "https://trace-force-ai.vercel.app,https://traceforge-ai.vercel.app"
+    )
     max_retry_attempts: int = 2
 
     @property
     def cors_origins(self) -> list[str]:
-        return [o.strip() for o in self.allowed_origins.split(",") if o.strip()]
+        defaults = [
+            "http://localhost:3000",
+            "http://127.0.0.1:3000",
+            "https://trace-force-ai.vercel.app",
+            "https://traceforge-ai.vercel.app",
+        ]
+        configured = [o.strip() for o in self.allowed_origins.split(",") if o.strip()]
+        return list(dict.fromkeys([*defaults, *configured]))
 
 
 @lru_cache
